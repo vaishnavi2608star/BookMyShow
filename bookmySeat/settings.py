@@ -34,12 +34,12 @@ RAZORPAY_WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET")
 # SECURITY
 # ============================================================
 
-SECRET_KEY = os.environ.get(
-    "SECRET_KEY",
-    "django-insecure-dpavkoho2n30r)umt=4x4pori6x1fklos&p06wi&#8jo1m!z#+"
-)
+SECRET_KEY = os.environ.get("SECRET_KEY")
 
-DEBUG = os.environ.get("DEBUG", "True") == "True"
+if not SECRET_KEY:
+    raise ValueError("SECRET_KEY environment variable is not set")
+
+DEBUG = os.environ.get("DEBUG", "False") == "True"
 
 ALLOWED_HOSTS = os.environ.get(
     "ALLOWED_HOSTS",
@@ -122,12 +122,26 @@ WSGI_APPLICATION = "bookmySeat.wsgi.application"
 # DATABASE
 # ============================================================
 
+
+
+# ============================================================
+# DATABASE
+# ============================================================
+
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
-        "NAME": BASE_DIR / "db.sqlite3",
+        "NAME": BASE_DIR / (
+            "db_performance_test.sqlite3"
+            if os.getenv("PERFORMANCE_TEST") == "True"
+            else "db.sqlite3"
+        ),
+        "OPTIONS": {
+            "timeout": 30,
+        },
     }
 }
+
 
 
 # ============================================================
@@ -212,9 +226,23 @@ DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
 # CELERY
 # ============================================================
 
-CELERY_BROKER_URL = "redis://localhost:6379/0"
+from celery.schedules import crontab
+CELERY_BROKER_URL = os.getenv(
+    "REDIS_URL",
+    "redis://localhost:6379/0"
+)
 
-CELERY_RESULT_BACKEND = "redis://localhost:6379/0"
+CELERY_RESULT_BACKEND = CELERY_BROKER_URL
+# ============================================================
+# CELERY BEAT SCHEDULE
+# ============================================================
+
+CELERY_BEAT_SCHEDULE = {
+    "release-expired-bookings-every-minute": {
+        "task": "movies.tasks.release_expired_bookings_task",
+        "schedule": 60.0,
+    },
+}
 
 
 # ============================================================

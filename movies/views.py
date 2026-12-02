@@ -1,3 +1,6 @@
+from django.http import JsonResponse
+from django.views.decorators.http import require_GET, require_POST
+
 from decimal import Decimal
 import hashlib
 import hmac
@@ -671,6 +674,142 @@ def release_expired_bookings():
             )
 
 
+def get_seat_statuses(seats, exclude_booking_id=None):
+    """
+    Returns current seat status.
+    Can ignore the current user's booking while changing seats.
+    """
+
+    now = timezone.now()
+    seat_statuses = {}
+
+    booking_seats = BookingSeat.objects.filter(
+        seat__in=seats
+    ).select_related("booking")
+
+    # Ignore the booking currently being modified.
+    if exclude_booking_id is not None:
+        booking_seats = booking_seats.exclude(
+            booking_id=exclude_booking_id
+        )
+
+    for booking_seat in booking_seats:
+        seat_id = booking_seat.seat_id
+        booking = booking_seat.booking
+
+        if booking.status == "CONFIRMED":
+            seat_statuses[seat_id] = "booked"
+
+        elif (
+            booking.status == "PENDING"
+            and booking.reserved_until
+            and booking.reserved_until > now
+        ):
+            if seat_statuses.get(seat_id) != "booked":
+                seat_statuses[seat_id] = "reserved"
+
+    for seat in seats:
+        if seat.id not in seat_statuses:
+            seat_statuses[seat.id] = "available"
+
+    return seat_statuses
+
+# =========================================================
+# GET SEAT CONTEXT
+# =========================================================
+
+
+def get_seat_context(seats, exclude_booking_id=None):
+
+    seat_statuses = get_seat_statuses(
+        seats,
+        exclude_booking_id=exclude_booking_id,
+    )
+
+    pending_seat_ids = [
+        seat_id
+        for seat_id, status in seat_statuses.items()
+        if status == "reserved"
+    ]
+
+    confirmed_seat_ids = [
+        seat_id
+        for seat_id, status in seat_statuses.items()
+        if status == "booked"
+    ]
+
+    return pending_seat_ids, confirmed_seat_ids
+
+
+@login_required
+@require_GET
+def live_seat_status(request, theater_id):
+
+    theater = get_object_or_404(
+        Theater,
+        id=theater_id,
+    )
+
+    # Normal booking: do not exclude any booking.
+    exclude_booking_id = None
+
+    # Change Seats: exclude only the current user's booking.
+    booking_id = request.GET.get("booking_id")
+
+    if booking_id:
+        try:
+            booking_id = int(booking_id)
+        except (TypeError, ValueError):
+            return JsonResponse(
+                {"error": "Invalid booking ID."},
+                status=400,
+            )
+
+        booking = get_object_or_404(
+            Booking,
+            id=booking_id,
+            user=request.user,
+            theater=theater,
+            status="PENDING",
+        )
+
+        # Do not allow editing an expired reservation.
+        if (
+            not booking.reserved_until
+            or booking.reserved_until <= timezone.now()
+        ):
+            return JsonResponse(
+                {"error": "This booking reservation has expired."},
+                status=400,
+            )
+
+        exclude_booking_id = booking.id
+
+    seats = Seat.objects.filter(
+        theater=theater
+    )
+
+    seat_statuses = get_seat_statuses(
+        seats,
+        exclude_booking_id=exclude_booking_id,
+    )
+
+    data = {
+        "seats": [
+            {
+                "id": seat.id,
+                "status": seat_statuses[seat.id],
+            }
+            for seat in seats
+        ]
+    }
+
+    response = JsonResponse(data)
+    response["Cache-Control"] = "no-store"
+
+    return response
+
+
 # =========================================================
 # THEATER LIST
 # =========================================================
@@ -761,7 +900,398 @@ def create_razorpay_order_for_booking(booking):
 
     return payment, razorpay_order
 
+@login_required
+@require_GET
+def edit_booking_seats(request, booking_id):
 
+    # Release expired bookings first.
+    release_expired_bookings()
+
+    booking = get_object_or_404(
+        Booking.objects.select_related("theater", "movie"),
+        id=booking_id,
+        user=request.user,
+    )
+
+    # Only pending bookings can be edited.
+    if booking.status != "PENDING":
+        messages.error(
+            request,
+            "Only pending bookings can have their seats changed."
+        )
+        return redirect("booking_history")
+
+    # Check original reservation deadline.
+    if (
+        not booking.reserved_until
+        or booking.reserved_until <= timezone.now()
+    ):
+        messages.error(
+            request,
+            "Your seat reservation has expired."
+        )
+        return redirect("booking_history")
+
+    theater = booking.theater
+
+    seats = Seat.objects.filter(
+        theater=theater
+    ).order_by("seat_number")
+
+    # Ignore this booking while checking seat availability.
+    pending_seat_ids, confirmed_seat_ids = get_seat_context(
+        seats,
+        exclude_booking_id=booking.id,
+    )
+
+    # Get the seats currently selected in this booking.
+    selected_seat_ids = list(
+        booking.booking_seats.values_list(
+            "seat_id",
+            flat=True,
+        )
+    )
+
+    context = {
+        "booking": booking,
+        "theater": theater,
+        "seats": seats,
+        "pending_seat_ids": pending_seat_ids,
+        "confirmed_seat_ids": confirmed_seat_ids,
+        "change_booking": booking,
+        "selected_seat_ids": selected_seat_ids,
+    }
+
+    return render(
+        request,
+        "movies/seat-selection.html",
+        context,
+    )
+
+
+
+@login_required
+@require_POST
+def change_seats(request, booking_id):
+
+    release_expired_bookings()
+
+    booking = get_object_or_404(
+        Booking.objects.select_related("theater", "movie"),
+        id=booking_id,
+        user=request.user,
+    )
+
+    # -------------------------------------------------
+    # CHECK BOOKING STATUS
+    # -------------------------------------------------
+
+    if booking.status != "PENDING":
+        messages.error(
+            request,
+            "This booking cannot be modified."
+        )
+        return redirect("booking_history")
+
+    # -------------------------------------------------
+    # CHECK RESERVATION EXPIRY
+    # -------------------------------------------------
+
+    if (
+        not booking.reserved_until
+        or booking.reserved_until <= timezone.now()
+    ):
+        messages.error(
+            request,
+            "Your reservation has expired."
+        )
+        return redirect("booking_history")
+
+    # -------------------------------------------------
+    # GET SELECTED SEAT IDS
+    # -------------------------------------------------
+
+    selected_seat_ids = request.POST.getlist("seats")
+
+    if not selected_seat_ids:
+        messages.error(
+            request,
+            "Please select at least one seat."
+        )
+        return redirect(
+            "edit_booking_seats",
+            booking_id=booking.id,
+        )
+
+    try:
+        selected_seat_ids = [
+            int(seat_id)
+            for seat_id in selected_seat_ids
+        ]
+
+    except (TypeError, ValueError):
+        messages.error(
+            request,
+            "Invalid seat selection."
+        )
+        return redirect(
+            "edit_booking_seats",
+            booking_id=booking.id,
+        )
+
+    # -------------------------------------------------
+    # REJECT DUPLICATE SEAT IDS
+    # -------------------------------------------------
+
+    if len(selected_seat_ids) != len(set(selected_seat_ids)):
+        messages.error(
+            request,
+            "Duplicate seat selection is not allowed."
+        )
+        return redirect(
+            "edit_booking_seats",
+            booking_id=booking.id,
+        )
+
+    theater = booking.theater
+
+    # -------------------------------------------------
+    # VALIDATE SEATS BELONG TO THIS THEATER
+    # -------------------------------------------------
+
+    selected_seats = list(
+        Seat.objects.filter(
+            id__in=selected_seat_ids,
+            theater=theater,
+        )
+    )
+
+    if len(selected_seats) != len(selected_seat_ids):
+        messages.error(
+            request,
+            "Invalid seat selection for this theater."
+        )
+        return redirect(
+            "edit_booking_seats",
+            booking_id=booking.id,
+        )
+
+    # -------------------------------------------------
+    # UPDATE BOOKING SEATS ATOMICALLY
+    # -------------------------------------------------
+
+    try:
+
+        with transaction.atomic():
+
+            # Recheck booking status and expiry.
+            booking = Booking.objects.get(
+                id=booking_id,
+                user=request.user,
+            )
+
+            if (
+                booking.status != "PENDING"
+                or not booking.reserved_until
+                or booking.reserved_until <= timezone.now()
+            ):
+                raise ValueError(
+                    "This booking can no longer be modified."
+                )
+
+            # ---------------------------------------------
+            # PREVENT CHANGING ALREADY PAID BOOKINGS
+            # ---------------------------------------------
+
+            captured_payment_exists = Payment.objects.filter(
+                booking=booking,
+                status="CAPTURED",
+            ).exists()
+
+            if captured_payment_exists:
+                raise ValueError(
+                    "A payment has already been captured for this booking. "
+                    "Seats cannot be changed."
+                )
+
+            # ---------------------------------------------
+            # CHECK NEW SEATS AVAILABILITY
+            # ---------------------------------------------
+
+            for seat in selected_seats:
+
+                other_booking_seats = (
+                    BookingSeat.objects.filter(
+                        seat=seat
+                    )
+                    .exclude(
+                        booking=booking
+                    )
+                    .select_related("booking")
+                )
+
+                for other_booking_seat in other_booking_seats:
+
+                    other_booking = other_booking_seat.booking
+
+                    # Confirmed seats are unavailable.
+                    if other_booking.status == "CONFIRMED":
+                        raise ValueError(
+                            f"Seat {seat.seat_number} "
+                            "is already booked."
+                        )
+
+                    # Active pending reservations are unavailable.
+                    if (
+                        other_booking.status == "PENDING"
+                        and other_booking.reserved_until
+                        and other_booking.reserved_until
+                        > timezone.now()
+                    ):
+                        raise ValueError(
+                            f"Seat {seat.seat_number} "
+                            "is reserved by another user."
+                        )
+
+            # ---------------------------------------------
+            # GET OLD SEATS
+            # ---------------------------------------------
+
+            old_seats = list(
+    Seat.objects.filter(
+        booking_seat__booking=booking
+    )
+)
+
+            # ---------------------------------------------
+            # REMOVE OLD BOOKING-SEAT ASSOCIATIONS
+            # ---------------------------------------------
+
+            BookingSeat.objects.filter(
+                booking=booking
+            ).delete()
+
+            for old_seat in old_seats:
+
+                old_seat.is_booked = False
+
+                old_seat.save(
+                    update_fields=["is_booked"]
+                )
+
+            # ---------------------------------------------
+            # ADD NEW BOOKING-SEAT ASSOCIATIONS
+            # ---------------------------------------------
+
+            for seat in selected_seats:
+
+                BookingSeat.objects.create(
+                    booking=booking,
+                    seat=seat,
+                )
+
+                seat.is_booked = True
+
+                seat.save(
+                    update_fields=["is_booked"]
+                )
+
+            # ---------------------------------------------
+            # CANCEL OLD UNPAID PAYMENT ORDERS
+            # ---------------------------------------------
+
+            Payment.objects.filter(
+                booking=booking,
+                status__in=[
+                    "CREATED",
+                    "PENDING",
+                    "AUTHORIZED",
+                ],
+            ).update(
+                status="CANCELLED",
+                failure_reason=(
+                    "Superseded because booking seats were changed."
+                ),
+            )
+
+    except ValueError as error:
+
+        messages.error(
+            request,
+            str(error),
+        )
+
+        return redirect(
+            "edit_booking_seats",
+            booking_id=booking.id,
+        )
+
+    except Exception as error:
+
+        print(
+            "CHANGE SEATS DATABASE ERROR:",
+            repr(error),
+        )
+
+        messages.error(
+            request,
+            "Unable to change seats right now. "
+            "Please try again."
+        )
+
+        return redirect(
+            "booking_history"
+        )
+
+    # -------------------------------------------------
+    # CREATE NEW RAZORPAY ORDER
+    # -------------------------------------------------
+
+    try:
+
+        payment, razorpay_order = (
+            create_razorpay_order_for_booking(booking)
+        )
+
+    except Exception as error:
+
+        print(
+            "NEW RAZORPAY ORDER ERROR:",
+            repr(error),
+        )
+
+        messages.error(
+            request,
+            "Your seats have been updated, but payment order creation failed. "
+            "Please retry payment from your booking."
+        )
+
+        return redirect(
+            "booking_history"
+        )
+
+    # -------------------------------------------------
+    # PREPARE PAYMENT PAGE
+    # -------------------------------------------------
+
+    amount_in_paise = int(
+        payment.amount * Decimal("100")
+    )
+
+    context = {
+        "booking": booking,
+        "payment": payment,
+        "razorpay_order_id": razorpay_order["id"],
+        "razorpay_key_id": settings.RAZORPAY_KEY_ID,
+        "amount": amount_in_paise,
+        "currency": "INR",
+    }
+
+    return render(
+        request,
+        "movies/payment.html",
+        context,
+    )
 # =========================================================
 # BOOK SEATS
 # =========================================================
@@ -782,84 +1312,21 @@ def book_seats(request, theater_id):
         .filter(theater=theater)
         .order_by("seat_number")
     )
-
-    # =================================================
-    # SEAT CONTEXT
-    # =================================================
-
-    def get_seat_context():
-
-        active_pending_booking_ids = (
-            Booking.objects
-            .filter(
-                user=request.user,
-                theater=theater,
-                status="PENDING",
-                reserved_until__gt=timezone.now(),
-            )
-            .values_list(
-                "id",
-                flat=True,
-            )
-        )
-
-        pending_seat_ids = (
-            BookingSeat.objects
-            .filter(
-                booking_id__in=active_pending_booking_ids
-            )
-            .values_list(
-                "seat_id",
-                flat=True,
-            )
-        )
-
-        confirmed_booking_ids = (
-            Booking.objects
-            .filter(
-                theater=theater,
-                status="CONFIRMED",
-            )
-            .values_list(
-                "id",
-                flat=True,
-            )
-        )
-
-        confirmed_seat_ids = (
-            BookingSeat.objects
-            .filter(
-                booking_id__in=confirmed_booking_ids
-            )
-            .values_list(
-                "seat_id",
-                flat=True,
-            )
-        )
-
-        return (
-            pending_seat_ids,
-            confirmed_seat_ids,
-        )
-
     # =================================================
     # POST
     # =================================================
 
     if request.method == "POST":
-
         selected_seat_ids = request.POST.getlist(
             "seats"
         )
-
         # ---------------------------------------------
-        # NO SEAT SELECTED
+        # REJECT DUPLICATE SEAT IDS
         # ---------------------------------------------
-
-        if not selected_seat_ids:
+        if len(selected_seat_ids) != len(set(selected_seat_ids)):
 
             pending_ids, confirmed_ids = (
-                get_seat_context()
+                get_seat_context(seats)
             )
 
             return render(
@@ -870,10 +1337,61 @@ def book_seats(request, theater_id):
                     "seats": seats,
                     "pending_seat_ids": pending_ids,
                     "confirmed_seat_ids": confirmed_ids,
-                    "error":
-                        "Please select at least one seat.",
+                    "error": "Duplicate seat selection is not allowed.",
                 },
             )
+
+        # ---------------------------------------------
+        # VALIDATE SEAT IDS
+        # ---------------------------------------------
+
+        try:
+
+            selected_seat_ids = [
+                int(seat_id)
+                for seat_id in selected_seat_ids
+            ]
+
+        except (TypeError, ValueError):
+
+            pending_ids, confirmed_ids = (
+                get_seat_context(seats)
+            )
+
+            return render(
+                request,
+                "movies/seat-selection.html",
+                {
+                    "theater": theater,
+                    "seats": seats,
+                    "pending_seat_ids": pending_ids,
+                    "confirmed_seat_ids": confirmed_ids,
+                    "error": "Invalid seat selection.",
+                },
+            )
+
+        # ---------------------------------------------
+        # NO SEAT SELECTED
+        # ---------------------------------------------
+
+        if not selected_seat_ids:
+
+            pending_ids, confirmed_ids = (
+                get_seat_context(seats)
+            )
+
+            return render(
+                request,
+                "movies/seat-selection.html",
+                {
+                    "theater": theater,
+                    "seats": seats,
+                    "pending_seat_ids": pending_ids,
+                    "confirmed_seat_ids": confirmed_ids,
+                    "error": "Please select at least one seat.",
+                },
+            )
+
 
         try:
 
@@ -1036,7 +1554,7 @@ def book_seats(request, theater_id):
                     status="PENDING",
                     reserved_until=(
                         timezone.now()
-                        + timedelta(minutes=10)
+                        + timedelta(minutes=2)
                     ),
                 )
 
@@ -1104,7 +1622,7 @@ def book_seats(request, theater_id):
         except ValueError as error:
 
             pending_ids, confirmed_ids = (
-                get_seat_context()
+                get_seat_context(seats)
             )
 
             return render(
@@ -1131,7 +1649,7 @@ def book_seats(request, theater_id):
             )
 
             pending_ids, confirmed_ids = (
-                get_seat_context()
+                get_seat_context(seats)
             )
 
             return render(
@@ -1160,7 +1678,7 @@ def book_seats(request, theater_id):
             )
 
             pending_ids, confirmed_ids = (
-                get_seat_context()
+                get_seat_context(seats)
             )
 
             return render(
@@ -1182,7 +1700,7 @@ def book_seats(request, theater_id):
     # =================================================
 
     pending_ids, confirmed_ids = (
-        get_seat_context()
+        get_seat_context(seats)
     )
 
     return render(
@@ -1198,6 +1716,7 @@ def book_seats(request, theater_id):
 
 
 # =========================================================
+
 # MARK PAYMENT FAILED
 # =========================================================
 
@@ -1542,6 +2061,46 @@ def verify_payment(request):
                     "booking_confirmation",
                     booking_id=locked_booking.id,
                 )
+            # ---------------------------------------------
+            # REJECT OLD / SUPERSEDED PAYMENT ORDERS
+            # ---------------------------------------------
+
+            if locked_payment.status in [
+                "CANCELLED",
+                "REFUND_PENDING",
+            ]:
+
+                locked_payment.status = "REFUND_PENDING"
+
+                locked_payment.razorpay_payment_id = (
+                    razorpay_payment_id
+                )
+
+                locked_payment.razorpay_signature = (
+                    razorpay_signature
+                )
+
+                locked_payment.payment_method = (
+                    razorpay_payment.get("method")
+                )
+
+                locked_payment.save(
+                    update_fields=[
+                        "status",
+                        "razorpay_payment_id",
+                        "razorpay_signature",
+                        "payment_method",
+                        "updated_at",
+                    ]
+                )
+
+                messages.error(
+                    request,
+                    "This payment belongs to an old booking order. "
+                    "It requires refund review and cannot confirm your booking.",
+                )
+
+                return redirect("booking_history")
 
             # ---------------------------------------------
             # CHECK BOOKING STATUS
@@ -1575,49 +2134,62 @@ def verify_payment(request):
             # CHECK RESERVATION EXPIRY
             # ---------------------------------------------
 
+                        # ---------------------------------------------
+            # CHECK RESERVATION EXPIRY
+            # ---------------------------------------------
+
             if (
-                locked_booking.reserved_until
-                and
-                locked_booking.reserved_until
-                <= timezone.now()
+                not locked_booking.reserved_until
+                or locked_booking.reserved_until <= timezone.now()
             ):
 
+                locked_payment.status = "REFUND_PENDING"
+                locked_payment.razorpay_payment_id = (
+                    razorpay_payment_id
+                )
+                locked_payment.razorpay_signature = (
+                    razorpay_signature
+                )
+                locked_payment.payment_method = (
+                    razorpay_payment.get("method")
+                )
+
+                locked_payment.save(
+                    update_fields=[
+                        "status",
+                        "razorpay_payment_id",
+                        "razorpay_signature",
+                        "payment_method",
+                        "updated_at",
+                    ]
+                )
+
                 booking_seats = list(
-                    BookingSeat.objects
-                    .select_related("seat")
-                    .filter(
+                    BookingSeat.objects.filter(
                         booking=locked_booking
-                    )
+                    ).select_related("seat")
                 )
 
                 for booking_seat in booking_seats:
-
                     seat = booking_seat.seat
-
                     seat.is_booked = False
-
-                    seat.save(
-                        update_fields=[
-                            "is_booked"
-                        ]
-                    )
+                    seat.save(update_fields=["is_booked"])
 
                 BookingSeat.objects.filter(
                     booking=locked_booking
                 ).delete()
 
                 locked_booking.status = "EXPIRED"
-
                 locked_booking.save(
-                    update_fields=[
-                        "status"
-                    ]
+                    update_fields=["status"]
                 )
 
-                raise ValueError(
-                    "The seat reservation expired."
+                messages.error(
+                    request,
+                    "Your reservation expired. The captured payment requires refund review.",
                 )
 
+                return redirect("booking_history")
             # ---------------------------------------------
             # UPDATE PAYMENT
             # ---------------------------------------------
@@ -1945,7 +2517,24 @@ def retry_payment(request, booking_id):
         return redirect(
             "booking_history"
         )
+    # -------------------------------------------------
+    # CHECK FOR ALREADY CAPTURED PAYMENT
+    # -------------------------------------------------
 
+    if Payment.objects.filter(
+        booking=booking,
+        status="CAPTURED",
+    ).exists():
+
+        messages.error(
+            request,
+            "Payment has already been received for this booking. "
+            "Please contact support if your booking is not confirmed.",
+        )
+
+        return redirect(
+            "booking_history"
+        )
     # -------------------------------------------------
     # RESERVATION EXPIRED
     # -------------------------------------------------
@@ -2103,6 +2692,7 @@ def booking_confirmation(
     )
 
 
+
 # =========================================================
 # BOOKING HISTORY
 # =========================================================
@@ -2110,6 +2700,7 @@ def booking_confirmation(
 @login_required
 def booking_history(request):
 
+    # Release expired bookings
     release_expired_bookings()
 
     bookings = (
@@ -2134,21 +2725,31 @@ def booking_history(request):
 
     for booking in bookings:
 
+        # Get booked seat numbers
         seat_numbers = [
             booking_seat.seat.seat_number
             for booking_seat
             in booking.booking_seats.all()
         ]
 
+        # Calculate total price
         total_price = (
             len(seat_numbers)
             * booking.theater.ticket_price
         )
 
+        # Get ALL payment attempts
+        payment_history = list(
+            booking.payments.all().order_by(
+                "-created_at"
+            )
+        )
+
+        # Get latest payment
         latest_payment = (
-            booking.payments
-            .order_by("-created_at")
-            .first()
+            payment_history[0]
+            if payment_history
+            else None
         )
 
         booking_data.append(
@@ -2156,7 +2757,12 @@ def booking_history(request):
                 "booking": booking,
                 "seat_numbers": seat_numbers,
                 "total_price": total_price,
+
+                # Latest payment
                 "payment": latest_payment,
+
+                # Complete payment history
+                "payment_history": payment_history,
             }
         )
 
@@ -2484,8 +3090,7 @@ def razorpay_webhook(request):
                         },
                         status=200,
                     )
-
-                # -------------------------------------------------
+# -------------------------------------------------
                 # NEVER DOWNGRADE CONFIRMED BOOKING
                 # -------------------------------------------------
 
@@ -2493,7 +3098,6 @@ def razorpay_webhook(request):
                     locked_booking.status
                     == "CONFIRMED"
                 ):
-
                     return JsonResponse(
                         {
                             "status":
@@ -2501,7 +3105,41 @@ def razorpay_webhook(request):
                         },
                         status=200,
                     )
+                                # -------------------------------------------------
+                # REJECT OLD CANCELLED PAYMENT ORDERS
+                # -------------------------------------------------
 
+                                # -------------------------------------------------
+                # REJECT OLD / SUPERSEDED PAYMENT ORDERS
+                # -------------------------------------------------
+
+                if locked_payment.status in [
+                    "CANCELLED",
+                    "REFUND_PENDING",
+                ]:
+
+                    locked_payment.status = "REFUND_PENDING"
+
+                    locked_payment.razorpay_payment_id = payment_id
+
+                    locked_payment.payment_method = payment_method
+
+                    locked_payment.save(
+                        update_fields=[
+                            "status",
+                            "razorpay_payment_id",
+                            "payment_method",
+                            "updated_at",
+                        ]
+                    )
+
+                    return JsonResponse(
+                        {
+                            "status": "refund_pending",
+                            "reason": "This payment belongs to an old booking order.",
+                        },
+                        status=200,
+                    )
                 # -------------------------------------------------
                 # CHECK RESERVATION EXPIRY
                 # -------------------------------------------------

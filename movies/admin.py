@@ -16,6 +16,7 @@ from .models import (
     Seat,
     Booking,
     BookingSeat,
+    Payment,
     Review,
     ReviewReport,
     RecentlyViewedMovie,
@@ -621,3 +622,48 @@ class RecentlyViewedMovieAdmin(admin.ModelAdmin):
         "viewed_at",
     )
 
+# =========================================================
+# PAYMENT ADMIN
+# =========================================================
+
+@admin.register(Payment)
+class PaymentAdmin(admin.ModelAdmin):
+
+    list_display = (
+        "id",
+        "booking",
+        "amount",
+        "currency",
+        "status",
+        "created_at",
+        "updated_at",
+    )
+
+    search_fields = (
+        "booking__booking_reference",
+        "razorpay_order_id",
+        "razorpay_payment_id",
+        "razorpay_refund_id",
+    )
+
+    list_filter = (
+        "status",
+        "currency",
+        "created_at",
+    )
+
+    readonly_fields = (
+        "booking",
+        "amount",
+        "currency",
+        "status",
+        "razorpay_order_id",
+        "razorpay_payment_id",
+        "razorpay_refund_id",
+        "created_at",
+        "updated_at",
+    )
+
+    ordering = (
+        "-created_at",
+    )
