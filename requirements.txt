@@ -8,9 +8,11 @@ click==8.5.0
 click-didyoumean==0.3.1
 click-plugins==1.1.1.2
 click-repl==0.3.0
+cloudinary==1.47.0
 colorama==0.4.6
 dj-database-url==3.1.2
 Django==6.1
+django-cloudinary-storage==0.3.0
 git-filter-repo==2.47.0
 gunicorn==27.0.1
 idna==3.18
